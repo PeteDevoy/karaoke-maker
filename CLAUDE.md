@@ -1,0 +1,226 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+Karaoke Maker is a Python GUI application that creates karaoke videos from MP3 files. It uses AI to transcribe vocals (Whisper), separates vocals from instrumentals (optional Demucs), aligns lyrics to timestamps, and renders animated karaoke videos (FFmpeg).
+
+## Development Commands
+
+### Setup
+```bash
+# Initial setup (creates venv, installs dependencies, checks FFmpeg)
+./setup.sh
+
+# Test dependencies are correctly installed
+python test_setup.py
+```
+
+### Running the Application
+```bash
+# Standard run (auto-detects GPU/CPU)
+python main.py
+
+# Force CPU mode (if GPU compatibility issues)
+./run-cpu.sh
+# or
+export CUDA_VISIBLE_DEVICES=-1
+python main.py
+```
+
+### Optional: Installing Demucs
+```bash
+# Demucs is optional but recommended for better karaoke quality
+# See INSTALL_DEMUCS.md for detailed instructions
+./install-demucs.sh
+
+# Manual installation (requires system dependencies)
+# Ubuntu/Debian:
+sudo apt install lame liblame-dev
+pip install lameenc
+pip install -U git+https://github.com/facebookresearch/demucs#egg=demucs
+```
+
+## Architecture
+
+### Processing Pipeline
+
+The application follows a sequential processing pipeline:
+
+1. **Vocal Separation** (`audio_processor.py`): Uses Demucs to separate vocals from instrumentals. Falls back to using original audio if Demucs is not installed.
+2. **Lyrics Acquisition** (`lyrics_handler.py`, `alignment.py`): Three methods:
+   - Auto-transcribe: Whisper transcribes vocals with word-level timestamps
+   - Lookup: AZLyrics API fetches lyrics, then forced alignment matches them to audio
+   - Manual: User-provided lyrics with forced alignment
+3. **Video Rendering** (`video_renderer.py`): FFmpeg generates video with frame-by-frame lyrics animation
+
+### Core Modules
+
+**main.py** - CustomTkinter GUI application
+- Manages UI state and user interactions
+- Coordinates processing pipeline in background threads
+- Thread-safe progress updates via queue
+
+**audio_processor.py** - VocalSeparator class
+- Lazy-loads Demucs model (htdemucs preset)
+- GPU compatibility checking (requires CUDA capability >= 7.0)
+- Fallback mode: converts MP3 to WAV without separation if Demucs unavailable
+
+**lyrics_handler.py** - LyricsHandler class
+- Loads Whisper model for transcription (default: 'base' model)
+- `transcribe_with_timestamps()`: Returns word-level timestamps directly from Whisper
+- `lookup_lyrics()`: Uses azapi to scrape AZLyrics (unreliable, often blocked)
+
+**alignment.py** - LyricsAligner class
+- Forced alignment: transcribes audio with Whisper, then matches user-provided lyrics to transcribed words
+- Uses simple sequential matching algorithm (can be improved with DTW)
+
+**video_renderer.py** - VideoRenderer class
+- Renders 1920x1080 @ 15 FPS karaoke videos
+- Frame caching to avoid re-rendering identical frames
+- Gradient backgrounds or custom images
+- FFmpeg pipes frames via stdin, muxes with audio
+
+**utils.py** - Helper functions
+- `extract_metadata()`: Extracts artist/title from MP3 ID3 tags using mutagen
+- `sanitize_filename()`: Cleans filenames for safe saving
+
+### Key Dependencies
+
+- **CustomTkinter**: Modern dark-themed GUI framework
+- **Whisper**: OpenAI's speech recognition for transcription and alignment
+- **Demucs**: Meta's music source separation (optional)
+- **azapi**: AZLyrics scraper (unreliable)
+- **PyTorch**: ML framework for Whisper and Demucs
+- **FFmpeg**: Video encoding (must be in system PATH)
+- **Pillow**: Frame rendering
+
+### GPU Compatibility
+
+The codebase includes GPU compatibility checks in multiple modules:
+- Checks CUDA capability with `torch.cuda.get_device_capability()`
+- PyTorch 2.0+ requires CUDA capability >= 7.0
+- Automatically falls back to CPU if GPU is incompatible or unavailable
+- Older GPUs (capability < 7.0) will trigger CPU mode
+
+Each module that uses PyTorch (`audio_processor.py`, `lyrics_handler.py`, `alignment.py`) independently checks GPU compatibility in `_get_device()` method.
+
+### Processing Workflow
+
+When user clicks "Generate Karaoke Video":
+
+1. `_generate_karaoke()` validates inputs and spawns background thread
+2. `_process_karaoke()` runs the pipeline:
+   - Creates temp directory
+   - VocalSeparator.separate_vocals() → vocals.wav, instrumental.wav
+   - Based on mode:
+     - Auto: LyricsHandler.transcribe_with_timestamps() → word timestamps
+     - Lookup/Manual: LyricsAligner.align_lyrics_to_audio() → word timestamps
+   - VideoRenderer.generate_karaoke_video() → final MP4
+   - Uses **instrumental.wav** (no vocals) as audio track
+3. Progress updates via queue (`_update_progress()` → `progress_queue`)
+4. Cleanup: Delete temp files, free model memory, re-enable UI
+
+### Thread Safety
+
+- Main GUI runs on main thread
+- Processing happens in daemon background threads
+- Progress updates use `queue.Queue` for thread-safe communication
+- UI updates scheduled with `self.after(0, lambda: ...)` to run on main thread
+
+## Common Issues
+
+### FFmpeg Not Found
+- FFmpeg must be installed and in system PATH
+- Test with: `ffmpeg -version`
+- Application will fail if FFmpeg is missing
+
+### GPU/CUDA Errors
+- The app auto-detects GPU compatibility issues
+- Fallback to CPU mode is automatic
+- Force CPU with `export CUDA_VISIBLE_DEVICES=-1`
+- See GPU_TROUBLESHOOTING.md for details
+
+### Demucs Not Available
+- App works without Demucs (uses original audio for transcription)
+- Karaoke video will contain vocals if Demucs not installed
+- For better quality, install Demucs separately
+
+### AZLyrics Lookup Failures
+- AZLyrics often blocks automated requests (rate limiting, bot detection)
+- Recommend users use Auto-transcribe mode instead (more reliable)
+- Lookup failure is expected and normal
+
+### Model Downloads on First Run
+- Whisper model (~140MB) downloads on first transcription
+- Demucs model (~300MB) downloads on first separation (if installed)
+- Models cached in `~/.cache/` for future use
+
+## Code Modification Notes
+
+### Changing Whisper Model Size
+Edit the `model_size` parameter in `lyrics_handler.py` or `alignment.py`:
+- 'tiny': Fastest, least accurate
+- 'base': Default, good balance (recommended)
+- 'small', 'medium': Better accuracy, slower
+- 'large': Best accuracy, very slow
+
+### Changing Video Resolution or FPS
+Edit `video_renderer.py` `__init__()`:
+```python
+self.fps = 15  # Frames per second
+self.resolution = (1920, 1080)  # Width x height
+```
+
+### Adding Gradient Presets
+Add to `GRADIENT_PRESETS` dict in `video_renderer.py`:
+```python
+GRADIENT_PRESETS = {
+    'preset_name': ((top_r, top_g, top_b), (bottom_r, bottom_g, bottom_b)),
+}
+```
+
+### Changing Demucs Model
+Edit `audio_processor.py` `_load_model()`:
+```python
+self.model = get_model('htdemucs')  # Options: htdemucs, htdemucs_ft, mdx, etc.
+```
+Note: htdemucs_ft is higher quality but 4x slower
+
+## Dependencies Installation
+
+Required:
+```bash
+pip install -r requirements.txt
+```
+
+Optional (Demucs):
+```bash
+# Install system dependencies first
+# Ubuntu/Debian: sudo apt install lame liblame-dev
+# Fedora: sudo dnf install lame lame-devel
+# macOS: brew install lame
+pip install lameenc
+pip install -U git+https://github.com/facebookresearch/demucs#egg=demucs
+```
+
+## Repository Structure
+
+```
+karaoke-maker/
+├── main.py                      # GUI application entry point
+├── audio_processor.py           # Demucs vocal separation
+├── lyrics_handler.py            # Whisper transcription + azapi lookup
+├── alignment.py                 # Forced lyrics-to-audio alignment
+├── video_renderer.py            # FFmpeg video rendering
+├── utils.py                     # Metadata extraction helpers
+├── requirements.txt             # Required dependencies
+├── requirements-optional.txt    # Optional (Demucs)
+├── setup.sh                     # Setup script (Linux/macOS)
+├── run.sh / run-cpu.sh         # Run scripts
+├── test_setup.py               # Dependency verification
+├── assets/                      # Default backgrounds, fonts
+├── packaging/                   # PyInstaller, Flatpak configs
+└── *.md                        # Documentation
+```

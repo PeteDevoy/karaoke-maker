@@ -1,0 +1,96 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# PyInstaller
+*.manifest
+*.spec
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model cache
+.cache/
+models/
+*.pth
+*.pt
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.log
+
+# Output files
+output/
+*.mp4
+*.wav
+*.mp3
+
+# User data
+user_backgrounds/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Type checking
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Flatpak build artifacts
+packaging/.flatpak-builder/
+packaging/repo/
+packaging/*.flatpak
+
+# Processing temp directories
+temp_*/
+karaoke_temp_*/
+
+# Whisper/Demucs model caches
+~/.cache/whisper/
+~/.cache/torch/

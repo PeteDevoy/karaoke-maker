@@ -1,0 +1,16 @@
+# Optional dependencies for enhanced features
+# Install with: pip install -r requirements-optional.txt
+
+# Demucs for high-quality vocal separation
+# Note: Requires lameenc which needs compilation
+# On Ubuntu/Debian: sudo apt install lame liblame-dev
+# On Fedora: sudo dnf install lame lame-devel
+# On macOS: brew install lame
+# Then: pip install lameenc
+# demucs>=4.0.0
+
+# Alternative: Install demucs from git (may work better)
+# pip install -U git+https://github.com/facebookresearch/demucs#egg=demucs
+
+# Faster Whisper for improved transcription speed
+# faster-whisper>=0.10.0

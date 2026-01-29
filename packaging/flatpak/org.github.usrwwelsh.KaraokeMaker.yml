@@ -1,0 +1,80 @@
+app-id: org.github.usrwwelsh.KaraokeMaker
+runtime: org.freedesktop.Platform
+runtime-version: '23.08'
+sdk: org.freedesktop.Sdk
+command: karaoke-maker
+
+finish-args:
+  # X11 + XShm access
+  - --share=ipc
+  - --socket=x11
+  # Wayland access
+  - --socket=wayland
+  # GPU access for CUDA (optional)
+  - --device=dri
+  # Audio playback
+  - --socket=pulseaudio
+  # File access
+  - --filesystem=home
+  # Network for model downloads and lyrics lookup
+  - --share=network
+
+modules:
+  # FFmpeg
+  - name: ffmpeg
+    config-opts:
+      - --enable-gpl
+      - --enable-libx264
+      - --enable-shared
+      - --disable-static
+      - --disable-doc
+    sources:
+      - type: archive
+        url: https://ffmpeg.org/releases/ffmpeg-6.1.tar.xz
+        sha256: 488c76e57dd9b3bee901f71d5c95eaf1db4a5a31fe46a28654e837144207c270
+
+  # Python dependencies
+  - name: python3-pip
+    buildsystem: simple
+    build-commands:
+      - pip3 install --prefix=/app --no-deps .
+    sources:
+      - type: archive
+        url: https://files.pythonhosted.org/packages/source/p/pip/pip-23.3.1.tar.gz
+        sha256: 1fcaa041308d01f14575f6d74bec50d1d7c4b1b9bcb93f2b1e96e2e7ccfdaa0e
+
+  # PyTorch (CPU-only build for smaller size, GPU version available)
+  - name: pytorch
+    buildsystem: simple
+    build-commands:
+      - pip3 install --prefix=/app --no-deps torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+    sources:
+      - type: file
+        url: https://download.pytorch.org/whl/cpu/torch-2.1.0%2Bcpu-cp311-cp311-linux_x86_64.whl
+        # Note: Update hash and URL for specific version
+
+  # Application dependencies
+  - name: karaoke-maker-deps
+    buildsystem: simple
+    build-commands:
+      - pip3 install --prefix=/app --no-deps -r requirements.txt
+    sources:
+      - type: file
+        path: ../../requirements.txt
+
+  # Main application
+  - name: karaoke-maker
+    buildsystem: simple
+    build-commands:
+      - install -D main.py /app/bin/karaoke-maker
+      - install -D audio_processor.py /app/lib/python3.11/site-packages/
+      - install -D lyrics_handler.py /app/lib/python3.11/site-packages/
+      - install -D alignment.py /app/lib/python3.11/site-packages/
+      - install -D video_renderer.py /app/lib/python3.11/site-packages/
+      - install -D utils.py /app/lib/python3.11/site-packages/
+      # Desktop file and icon
+      # - install -D packaging/flatpak/org.github.usrwwelsh.KaraokeMaker.desktop /app/share/applications/
+      # - install -D packaging/flatpak/org.github.usrwwelsh.KaraokeMaker.svg /app/share/icons/hicolor/scalable/apps/
+    sources:
+      - type: dir
+        path: ../..

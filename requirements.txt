@@ -1,0 +1,10 @@
+customtkinter>=5.2.0
+openai-whisper>=20231117
+azapi>=2.0.0
+mutagen>=1.47.0
+ffmpeg-python>=0.2.0
+Pillow>=10.0.0
+torch>=2.0.0
+torchaudio>=2.0.0
+numpy>=1.24.0
+soundfile>=0.12.0
