@@ -2,6 +2,9 @@
 
 A user-friendly GUI application for creating karaoke videos from MP3 files. Select an MP3, let AI transcribe the lyrics, and generate a karaoke video with animated lyrics.
 
+### Example generated video
+[![Doris Lujan - You Are My Junkie](https://img.youtube.com/vi/XPUibKg3l8o/0.jpg)](https://www.youtube.com/watch?v=XPUibKg3l8o)
+
 ## Features
 
 - **AI-Powered Lyrics Transcription**:
