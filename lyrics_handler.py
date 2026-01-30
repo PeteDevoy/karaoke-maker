@@ -1,19 +1,82 @@
 """Lyrics handling module for transcription, lookup, and manual input."""
 
 import os
+import sys
+import re
+import io
 from typing import List, Dict, Optional, Callable
+from contextlib import redirect_stderr
 import torch
+
+
+class ProgressCapture(io.StringIO):
+    """Captures stderr/stdout and parses progress bars (tqdm, percentages, etc.)."""
+
+    def __init__(self, callback: Optional[Callable] = None, original_stream=None):
+        super().__init__()
+        self.callback = callback
+        self.original_stream = original_stream
+        self.last_line = ""
+
+    def write(self, text):
+        """Override write to capture and parse progress."""
+        # Also write to original stream
+        if self.original_stream:
+            self.original_stream.write(text)
+            self.original_stream.flush()
+
+        # Capture the text
+        if text and text.strip():
+            self.last_line = text
+            self._parse_progress(text)
+
+        return len(text)
+
+    def _parse_progress(self, text):
+        """Parse progress from various formats."""
+        if not self.callback:
+            return
+
+        # Parse tqdm format: "9%|██████▋ | 11.7/128.7 [00:19<03:11, 1.64s/seconds]"
+        tqdm_match = re.search(r'(\d+)%\|', text)
+        if tqdm_match:
+            percent = int(tqdm_match.group(1))
+            # Extract additional info if available
+            detail_match = re.search(r'\|\s*([\d.]+)/([\d.]+)', text)
+            if detail_match:
+                current = float(detail_match.group(1))
+                total = float(detail_match.group(2))
+                detail_msg = f"Processing: {current:.1f}/{total:.1f} ({percent}%)"
+            else:
+                detail_msg = f"Processing: {percent}%"
+
+            # Call with detail progress only (don't override main progress)
+            self.callback(None, None, detail_msg, percent)
+            return
+
+        # Parse simple percentage format: "45%"
+        percent_match = re.search(r'(\d+)%', text)
+        if percent_match:
+            percent = int(percent_match.group(1))
+            self.callback(None, None, text.strip(), percent)
+            return
+
+    def flush(self):
+        """Override flush."""
+        if self.original_stream:
+            self.original_stream.flush()
+        super().flush()
 
 
 class LyricsHandler:
     """Handles lyrics acquisition through various methods."""
 
-    def __init__(self, progress_callback: Optional[Callable[[str, float], None]] = None):
+    def __init__(self, progress_callback: Optional[Callable] = None):
         """
         Initialize LyricsHandler.
 
         Args:
-            progress_callback: Optional callback function(message, progress_percent)
+            progress_callback: Optional callback function(message, progress_percent, detail_message, detail_percent)
         """
         self.progress_callback = progress_callback
         self.whisper_model = None
@@ -40,10 +103,10 @@ class LyricsHandler:
             print(f"Error checking GPU: {e}")
             return 'cpu'
 
-    def _update_progress(self, message: str, percent: float):
+    def _update_progress(self, message: str = None, percent: float = None, detail_message: str = None, detail_percent: float = None):
         """Update progress via callback if provided."""
         if self.progress_callback:
-            self.progress_callback(message, percent)
+            self.progress_callback(message, percent, detail_message, detail_percent)
 
     def _load_whisper_model(self, model_size: str = 'base'):
         """Load Whisper model for transcription."""
@@ -73,17 +136,23 @@ class LyricsHandler:
         """
         self._load_whisper_model(model_size)
 
-        self._update_progress("Transcribing vocals...", 15)
+        self._update_progress("Transcribing vocals...", 15, "Running Whisper AI model...", 0)
 
         try:
             # Transcribe with word-level timestamps
-            result = self.whisper_model.transcribe(
-                vocals_path,
-                word_timestamps=True,
-                verbose=False
+            # Capture stderr to get any progress output
+            progress_capture = ProgressCapture(
+                callback=self._update_progress,
+                original_stream=sys.stderr
             )
+            with redirect_stderr(progress_capture):
+                result = self.whisper_model.transcribe(
+                    vocals_path,
+                    word_timestamps=True,
+                    verbose=False  # Keep False to avoid too much output
+                )
 
-            self._update_progress("Processing transcription...", 80)
+            self._update_progress("Processing transcription...", 80, "Extracting word timestamps...", 90)
 
             # Extract word-level timestamps
             words_with_timestamps = []

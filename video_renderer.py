@@ -13,12 +13,12 @@ import io
 class VideoRenderer:
     """Handles karaoke video generation."""
 
-    def __init__(self, progress_callback: Optional[Callable[[str, float], None]] = None):
+    def __init__(self, progress_callback: Optional[Callable] = None):
         """
         Initialize VideoRenderer.
 
         Args:
-            progress_callback: Optional callback function(message, progress_percent)
+            progress_callback: Optional callback function(message, progress_percent, detail_message, detail_percent)
         """
         self.progress_callback = progress_callback
         self.fps = 15  # 15 FPS is plenty for lyrics (text doesn't need high FPS)
@@ -28,10 +28,10 @@ class VideoRenderer:
         self._cache_hits = 0  # Track how many times cache was used
         self._cache_misses = 0  # Track how many times we had to render
 
-    def _update_progress(self, message: str, percent: float):
+    def _update_progress(self, message: str = None, percent: float = None, detail_message: str = None, detail_percent: float = None):
         """Update progress via callback if provided."""
         if self.progress_callback:
-            self.progress_callback(message, percent)
+            self.progress_callback(message, percent, detail_message, detail_percent)
 
     def _create_gradient_background(
         self,
@@ -228,7 +228,8 @@ class VideoRenderer:
 
             # Draw each word in the line
             for word_info in line_words:
-                word = word_info['word']
+                # Normalize apostrophes to standard ASCII (fixes rendering issues)
+                word = word_info['word'].replace(''', "'").replace(''', "'").replace('`', "'")
                 start = word_info['start']
                 end = word_info['end']
 
@@ -534,7 +535,8 @@ class VideoRenderer:
         current_width = 0
 
         for word_info in words:
-            word = word_info['word']
+            # Normalize apostrophes to standard ASCII
+            word = word_info['word'].replace(''', "'").replace(''', "'").replace('`', "'")
 
             # Measure word width
             try:
@@ -588,7 +590,7 @@ class VideoRenderer:
             current_time: Current time in seconds
 
         Returns:
-            True if in a large gap (>2.5s between words), False otherwise
+            True if in a large gap (>6s between words), False otherwise
         """
         # Find the last word that ended before current_time
         last_word = None
@@ -608,7 +610,7 @@ class VideoRenderer:
         # Check if there's a large gap between last and next word
         if last_word and next_word:
             gap_size = next_word['start'] - last_word['end']
-            return gap_size > 2.5
+            return gap_size > 6.0
 
         return False
 
@@ -700,11 +702,32 @@ class VideoRenderer:
         if background.mode != 'RGB':
             background = background.convert('RGB')
 
-        # Calculate video duration from last word
+        # Get actual audio duration
+        import subprocess
+        try:
+            result = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', audio_path],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            audio_duration = float(result.stdout.strip())
+        except Exception:
+            audio_duration = None
+
+        # Calculate video duration from lyrics, but cap at audio duration
         if aligned_lyrics:
-            duration = aligned_lyrics[-1]['end'] + 2.0  # Add 2 seconds padding
+            lyrics_duration = aligned_lyrics[-1]['end'] + 2.0  # Add 2 seconds padding
+            if audio_duration:
+                duration = min(lyrics_duration, audio_duration)
+                if lyrics_duration > audio_duration + 5:
+                    print(f"Warning: Lyrics extend {lyrics_duration - audio_duration:.1f}s past audio end")
+                    print(f"Capping video to audio duration: {audio_duration:.1f}s")
+            else:
+                duration = lyrics_duration
         else:
-            duration = 10.0  # Default 10 seconds if no lyrics
+            duration = audio_duration if audio_duration else 10.0
 
         total_frames = int(duration * self.fps)
 
@@ -760,7 +783,8 @@ class VideoRenderer:
         }
 
         for idx, word_info in enumerate(aligned_lyrics):
-            word = word_info['word']
+            # Normalize apostrophes to standard ASCII
+            word = word_info['word'].replace(''', "'").replace(''', "'").replace('`', "'")
 
             # Render word in each state
             for state, color in colors.items():
@@ -860,21 +884,40 @@ class VideoRenderer:
             output_path: Output video path
             total_frames: Total number of frames to render
         """
-        # Detect GPU encoding
+        # Detect GPU encoding (with compatibility check)
         video_codec = 'libx264'
         codec_preset = 'veryfast'
 
         try:
-            result = subprocess.run(
-                ['ffmpeg', '-hide_banner', '-encoders'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            if 'h264_nvenc' in result.stdout:
-                video_codec = 'h264_nvenc'
-                codec_preset = 'p4'
-                print("Using GPU encoding (h264_nvenc) for faster video generation")
+            # Check if GPU is compatible (same check as PyTorch modules)
+            import torch
+            gpu_compatible = False
+
+            if torch.cuda.is_available():
+                try:
+                    capability = torch.cuda.get_device_capability(0)
+                    major, minor = capability
+                    # Only use GPU encoding if capability >= 7.0
+                    if major >= 7:
+                        gpu_compatible = True
+                    else:
+                        print(f"GPU detected (capability {major}.{minor}) but too old for reliable encoding")
+                        print("Using CPU encoding (libx264) instead")
+                except Exception:
+                    pass
+
+            # Only try GPU encoding if GPU is compatible
+            if gpu_compatible:
+                result = subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-encoders'],
+                    capture_output=True,
+                    text=True,
+                    timeout=2
+                )
+                if 'h264_nvenc' in result.stdout:
+                    video_codec = 'h264_nvenc'
+                    codec_preset = 'p4'
+                    print("Using GPU encoding (h264_nvenc) for faster video generation")
         except Exception:
             pass
 
@@ -902,11 +945,12 @@ class VideoRenderer:
 
         try:
             # Start FFmpeg process
+            # Use DEVNULL for stderr to prevent deadlock (FFmpeg writes lots of progress info)
             process = subprocess.Popen(
                 ffmpeg_cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
             )
 
             # Render and pipe frames
@@ -918,8 +962,8 @@ class VideoRenderer:
                     next_word_time = self._get_next_word_time(aligned_lyrics, current_time)
                     time_until_next = next_word_time - current_time
 
-                    # Show countdown for gaps > 2.5 seconds
-                    if time_until_next > 2.5:
+                    # Show countdown for gaps > 6 seconds
+                    if time_until_next > 6.0:
                         next_line = self._get_next_line_preview(aligned_lyrics, current_time)
                         frame = self._render_countdown_frame(
                             background,
@@ -960,9 +1004,12 @@ class VideoRenderer:
                 # Update progress
                 if frame_num % self.fps == 0:  # Update every second
                     progress = 10 + (frame_num / total_frames) * 85
+                    detail_percent = (frame_num / total_frames) * 100
                     self._update_progress(
-                        f"Rendering and encoding... {frame_num}/{total_frames}",
-                        progress
+                        "Rendering and encoding video...",
+                        progress,
+                        f"Frame {frame_num}/{total_frames} ({detail_percent:.1f}%)",
+                        detail_percent
                     )
 
                 # Clear cache every 500 frames to avoid memory bloat
@@ -971,6 +1018,7 @@ class VideoRenderer:
 
             # Close stdin to signal end of input
             process.stdin.close()
+            self._update_progress("Finalizing video encoding...", 95)
 
             # Print cache statistics
             total_frames_requested = self._cache_hits + self._cache_misses
@@ -983,11 +1031,29 @@ class VideoRenderer:
                 print(f"  Performance boost: {self._cache_hits / max(self._cache_misses, 1):.1f}x fewer renders")
 
             # Wait for FFmpeg to finish
-            stdout, stderr = process.communicate()
+            process.communicate()
 
             if process.returncode != 0:
-                raise RuntimeError(f"FFmpeg encoding failed: {stderr.decode()}")
+                raise RuntimeError(f"FFmpeg encoding failed with return code: {process.returncode}")
 
+        except BrokenPipeError as e:
+            # FFmpeg finished early (probably due to -shortest flag)
+            # This is normal - audio may be shorter than calculated frames
+            if 'process' in locals():
+                try:
+                    process.communicate(timeout=2)
+                    # Check if FFmpeg actually succeeded despite the broken pipe
+                    if process.returncode == 0:
+                        # Success! FFmpeg finished normally
+                        print("Video encoding completed (FFmpeg finished early)")
+                        return
+                    else:
+                        # Actually failed
+                        raise RuntimeError(f"FFmpeg encoding failed (returncode: {process.returncode})")
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise RuntimeError(f"FFmpeg encoding hung (broken pipe)")
+            raise RuntimeError(f"Video encoding failed: {e}")
         except Exception as e:
             if 'process' in locals():
                 process.kill()
@@ -1010,23 +1076,41 @@ class VideoRenderer:
             fps: Frames per second
         """
         # Try to use GPU encoding for much faster processing
-        # Falls back to CPU if GPU not available
+        # Falls back to CPU if GPU not available or incompatible
         video_codec = 'libx264'
         codec_preset = 'veryfast'  # Much faster than 'medium'
 
-        # Check if NVIDIA GPU encoder is available
+        # Check if GPU is compatible and NVIDIA GPU encoder is available
         try:
-            import subprocess
-            result = subprocess.run(
-                ['ffmpeg', '-hide_banner', '-encoders'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            if 'h264_nvenc' in result.stdout:
-                video_codec = 'h264_nvenc'
-                codec_preset = 'p4'  # NVENC preset (p1=fastest, p7=slowest)
-                print("Using GPU encoding (h264_nvenc) for faster video generation")
+            import torch
+            gpu_compatible = False
+
+            if torch.cuda.is_available():
+                try:
+                    capability = torch.cuda.get_device_capability(0)
+                    major, minor = capability
+                    # Only use GPU encoding if capability >= 7.0
+                    if major >= 7:
+                        gpu_compatible = True
+                    else:
+                        print(f"GPU detected (capability {major}.{minor}) but too old for reliable encoding")
+                        print("Using CPU encoding (libx264) instead")
+                except Exception:
+                    pass
+
+            # Only try GPU encoding if GPU is compatible
+            if gpu_compatible:
+                import subprocess
+                result = subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-encoders'],
+                    capture_output=True,
+                    text=True,
+                    timeout=2
+                )
+                if 'h264_nvenc' in result.stdout:
+                    video_codec = 'h264_nvenc'
+                    codec_preset = 'p4'  # NVENC preset (p1=fastest, p7=slowest)
+                    print("Using GPU encoding (h264_nvenc) for faster video generation")
         except Exception:
             pass
 

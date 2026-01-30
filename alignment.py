@@ -1,19 +1,81 @@
 """Forced alignment module for syncing lyrics to audio."""
 
+import sys
+import io
 import torch
 from typing import List, Dict, Optional, Callable
+from contextlib import redirect_stderr
 import re
+
+
+class ProgressCapture(io.StringIO):
+    """Captures stderr/stdout and parses progress bars (tqdm, percentages, etc.)."""
+
+    def __init__(self, callback: Optional[Callable] = None, original_stream=None):
+        super().__init__()
+        self.callback = callback
+        self.original_stream = original_stream
+        self.last_line = ""
+
+    def write(self, text):
+        """Override write to capture and parse progress."""
+        # Also write to original stream
+        if self.original_stream:
+            self.original_stream.write(text)
+            self.original_stream.flush()
+
+        # Capture the text
+        if text and text.strip():
+            self.last_line = text
+            self._parse_progress(text)
+
+        return len(text)
+
+    def _parse_progress(self, text):
+        """Parse progress from various formats."""
+        if not self.callback:
+            return
+
+        # Parse tqdm format: "9%|██████▋ | 11.7/128.7 [00:19<03:11, 1.64s/seconds]"
+        tqdm_match = re.search(r'(\d+)%\|', text)
+        if tqdm_match:
+            percent = int(tqdm_match.group(1))
+            # Extract additional info if available
+            detail_match = re.search(r'\|\s*([\d.]+)/([\d.]+)', text)
+            if detail_match:
+                current = float(detail_match.group(1))
+                total = float(detail_match.group(2))
+                detail_msg = f"Processing: {current:.1f}/{total:.1f} ({percent}%)"
+            else:
+                detail_msg = f"Processing: {percent}%"
+
+            # Call with detail progress only (don't override main progress)
+            self.callback(None, None, detail_msg, percent)
+            return
+
+        # Parse simple percentage format: "45%"
+        percent_match = re.search(r'(\d+)%', text)
+        if percent_match:
+            percent = int(percent_match.group(1))
+            self.callback(None, None, text.strip(), percent)
+            return
+
+    def flush(self):
+        """Override flush."""
+        if self.original_stream:
+            self.original_stream.flush()
+        super().flush()
 
 
 class LyricsAligner:
     """Handles forced alignment of lyrics to audio."""
 
-    def __init__(self, progress_callback: Optional[Callable[[str, float], None]] = None):
+    def __init__(self, progress_callback: Optional[Callable] = None):
         """
         Initialize LyricsAligner.
 
         Args:
-            progress_callback: Optional callback function(message, progress_percent)
+            progress_callback: Optional callback function(message, progress_percent, detail_message, detail_percent)
         """
         self.progress_callback = progress_callback
         self.whisper_model = None
@@ -40,10 +102,10 @@ class LyricsAligner:
             print(f"Error checking GPU: {e}")
             return 'cpu'
 
-    def _update_progress(self, message: str, percent: float):
+    def _update_progress(self, message: str = None, percent: float = None, detail_message: str = None, detail_percent: float = None):
         """Update progress via callback if provided."""
         if self.progress_callback:
-            self.progress_callback(message, percent)
+            self.progress_callback(message, percent, detail_message, detail_percent)
 
     def _load_whisper_model(self, model_size: str = 'base'):
         """Load Whisper model."""
@@ -66,8 +128,9 @@ class LyricsAligner:
         Returns:
             List of words
         """
-        # Remove extra whitespace and split into words
-        words = re.findall(r'\b\w+\b', lyrics_text.lower())
+        # Split into words while preserving apostrophes and contractions
+        # This matches words including apostrophes (ain't, don't, it's, etc.)
+        words = re.findall(r"\b[\w']+\b", lyrics_text.lower())
         return words
 
     def align_lyrics_to_audio(
@@ -89,17 +152,23 @@ class LyricsAligner:
         """
         self._load_whisper_model(model_size)
 
-        self._update_progress("Transcribing for alignment...", 20)
+        self._update_progress("Transcribing for alignment...", 20, "Running Whisper AI model...", 0)
 
         # First, transcribe the audio to get word-level timestamps
         try:
-            result = self.whisper_model.transcribe(
-                vocals_path,
-                word_timestamps=True,
-                verbose=False
+            # Capture stderr to get any progress output
+            progress_capture = ProgressCapture(
+                callback=self._update_progress,
+                original_stream=sys.stderr
             )
+            with redirect_stderr(progress_capture):
+                result = self.whisper_model.transcribe(
+                    vocals_path,
+                    word_timestamps=True,
+                    verbose=False
+                )
 
-            self._update_progress("Aligning lyrics...", 60)
+            self._update_progress("Aligning lyrics...", 60, "Extracting transcription...", 50)
 
             # Extract transcribed words with timestamps
             transcribed_words = []
@@ -114,7 +183,7 @@ class LyricsAligner:
             # Prepare provided lyrics
             lyrics_words = self._prepare_lyrics_text(lyrics_text)
 
-            self._update_progress("Matching lyrics to audio...", 80)
+            self._update_progress("Matching lyrics to audio...", 80, f"Matching {len(lyrics_words)} words...", 70)
 
             # Try to match provided lyrics to transcribed words
             aligned_lyrics = self._match_lyrics(lyrics_words, transcribed_words)
@@ -159,12 +228,33 @@ class LyricsAligner:
             for i in range(trans_idx, min(trans_idx + 10, len(transcribed_words))):
                 trans_word = transcribed_words[i]['word']
 
-                # Simple similarity: check if words start with same letters
-                if trans_word.startswith(lyric_word[:3]) or lyric_word.startswith(trans_word[:3]):
-                    score = len(set(lyric_word) & set(trans_word))
-                    if score > best_score:
-                        best_score = score
+                # Calculate similarity score
+                # Clean both words for comparison (remove apostrophes for matching)
+                lyric_clean = lyric_word.replace("'", "")
+                trans_clean = trans_word.replace("'", "")
+
+                # Exact match (best)
+                if lyric_word == trans_word or lyric_clean == trans_clean:
+                    best_score = 1000  # Very high score
+                    best_match = i
+                    break
+
+                # Very close match (differ by 1 char)
+                elif abs(len(lyric_clean) - len(trans_clean)) <= 1:
+                    # Use Levenshtein-like similarity
+                    matches = sum(1 for a, b in zip(lyric_clean, trans_clean) if a == b)
+                    score = matches / max(len(lyric_clean), len(trans_clean))
+                    if score > 0.7 and score * 100 > best_score:  # 70% similarity threshold
+                        best_score = score * 100
                         best_match = i
+
+                # Prefix match (words start the same)
+                elif len(lyric_word) >= 3 and len(trans_word) >= 3:
+                    if trans_word.startswith(lyric_word[:3]) or lyric_word.startswith(trans_word[:3]):
+                        score = len(set(lyric_clean) & set(trans_clean))
+                        if score > best_score:
+                            best_score = score
+                            best_match = i
 
             if best_match is not None:
                 aligned.append({
