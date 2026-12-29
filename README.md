@@ -16,10 +16,13 @@ A user-friendly GUI application for creating karaoke videos from MP3 files. Sele
   - Vocal separation using Meta's Demucs (optional)
   - Clean instrumental tracks for true karaoke experience
 
-- **Customizable Visuals**:
-  - Multiple gradient background presets
-  - Custom background image support
-  - Smooth animated lyrics with word highlighting
+- **Karaoke-Style Visuals**:
+  - Lyrics fill progressively, letter by letter, as they are sung
+  - Up to four lines on screen: lines fade in before they are sung and fade out line by line afterwards
+  - Lead-in cue before a line that follows a pause: it slides at constant speed and touches the first letter exactly when singing starts
+  - Progress bar with a 4-3-2-1 countdown during the intro and long instrumental breaks
+  - Title card with song title and artist
+  - Multiple gradient background presets or a custom background image
 
 - **Real-Time Progress Tracking**:
   - Dual progress bars showing overall and detailed progress
@@ -186,6 +189,7 @@ karaoke-maker/
 ├── audio_processor.py      # Demucs vocal separation
 ├── lyrics_handler.py       # Whisper AI transcription
 ├── alignment.py            # Forced alignment for lyrics
+├── lyrics_text.py          # Lyrics line splitting, text normalisation
 ├── video_renderer.py       # FFmpeg video generation
 ├── utils.py                # Metadata extraction, helpers
 ├── requirements.txt        # Python dependencies

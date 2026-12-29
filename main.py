@@ -619,6 +619,9 @@ class KaraokeMakerApp(ctk.CTk):
 
             # Get background settings
             gradient_colors = GRADIENT_PRESETS.get(self.gradient_preset.get())
+            artist, title = extract_metadata(self.mp3_path)
+            if not title:
+                title = os.path.splitext(os.path.basename(self.mp3_path))[0]
 
             # Use instrumental track (no vocals) for karaoke video
             renderer.generate_karaoke_video(
@@ -626,7 +629,9 @@ class KaraokeMakerApp(ctk.CTk):
                 aligned_lyrics,
                 output_path,
                 background_image=self.background_image_path,
-                gradient_colors=gradient_colors
+                gradient_colors=gradient_colors,
+                title=title,
+                artist=artist,
             )
 
             self._update_progress("Karaoke video created successfully!", 100)

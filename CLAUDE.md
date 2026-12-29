@@ -53,7 +53,7 @@ The application follows a sequential processing pipeline:
    - Auto-transcribe: Whisper transcribes vocals with word-level timestamps
    - Lookup: AZLyrics API fetches lyrics, then forced alignment matches them to audio
    - Manual: User-provided lyrics with forced alignment
-3. **Video Rendering** (`video_renderer.py`): FFmpeg generates video with frame-by-frame lyrics animation
+3. **Video Rendering** (`video_renderer.py`): frames rendered with PIL and piped to FFmpeg
 
 ### Core Modules
 
@@ -76,11 +76,17 @@ The application follows a sequential processing pipeline:
 - Forced alignment: transcribes audio with Whisper, then matches user-provided lyrics to transcribed words
 - Uses simple sequential matching algorithm (can be improved with DTW)
 
+**lyrics_text.py** - splitting timed words into display lines, text normalisation
+
 **video_renderer.py** - VideoRenderer class
-- Renders 1920x1080 @ 15 FPS karaoke videos
-- Frame caching to avoid re-rendering identical frames
-- Gradient backgrounds or custom images
-- FFmpeg pipes frames via stdin, muxes with audio
+- 1920x1080 @ 25 FPS; style constants (colours, slot layout, fade/lead-in timings) at the top of the file
+- `_schedule()` decides when each line appears/vanishes, its slot (4 slots, wrapped parts stay together),
+  lead-in cues and intro/break progress bars
+- Fill position comes from per-line keypoints (time -> x pixel) built from character timings;
+  word keypoints sit on the visible ink (outline included), so a fill shows exactly at the word's start
+- Lead-in cue (`_cue_state`/`_draw_cue`): moves at constant speed and touches the first letter's outline
+  on the frame the line's first word starts, then shrinks into the word (modelled on Karafun)
+- Identical consecutive frames are re-used; frames piped to FFmpeg via stdin
 
 **utils.py** - Helper functions
 - `extract_metadata()`: Extracts artist/title from MP3 ID3 tags using mutagen
@@ -169,9 +175,10 @@ Edit the `model_size` parameter in `lyrics_handler.py` or `alignment.py`:
 ### Changing Video Resolution or FPS
 Edit `video_renderer.py` `__init__()`:
 ```python
-self.fps = 15  # Frames per second
+self.fps = 25  # Frames per second
 self.resolution = (1920, 1080)  # Width x height
 ```
+Layout is expressed as fractions of the frame size, so it scales with the resolution.
 
 ### Adding Gradient Presets
 Add to `GRADIENT_PRESETS` dict in `video_renderer.py`:
