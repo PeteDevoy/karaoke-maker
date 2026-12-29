@@ -76,7 +76,8 @@ The application follows a sequential processing pipeline:
 - Forced alignment: transcribes audio with Whisper, then matches user-provided lyrics to transcribed words
 - Uses simple sequential matching algorithm (can be improved with DTW)
 
-**lyrics_text.py** - splitting timed words into display lines, text normalisation
+**lyrics_text.py** - splitting timed words into display lines, timestamped-transcript format
+(`[start-end] word`, blank line between lyric lines), text normalisation
 
 **video_renderer.py** - VideoRenderer class
 - 1920x1080 @ 25 FPS; style constants (colours, slot layout, fade/lead-in timings) at the top of the file

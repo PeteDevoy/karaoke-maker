@@ -5,8 +5,6 @@ import os
 import sys
 import threading
 import queue
-from pathlib import Path
-from typing import Optional, List, Dict
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 import traceback
@@ -14,6 +12,7 @@ import traceback
 from audio_processor import VocalSeparator
 from lyrics_handler import LyricsHandler
 from alignment import LyricsAligner
+from lyrics_text import format_timestamped_lyrics, parse_timestamped_lyrics
 from video_renderer import VideoRenderer, GRADIENT_PRESETS
 from utils import extract_metadata, ensure_dir, sanitize_filename
 
@@ -288,44 +287,6 @@ class KaraokeMakerApp(ctk.CTk):
             self.background_image_path = filename
             self.bg_image_label.configure(text=os.path.basename(filename))
 
-    def _parse_lyrics_with_timestamps(self, lyrics_text: str) -> Optional[List[Dict[str, any]]]:
-        """
-        Parse lyrics text that contains timestamps in format: [start-end] word
-
-        Args:
-            lyrics_text: Text with format "[0.00-0.50] word" per line
-
-        Returns:
-            List of word dicts with 'word', 'start', 'end' keys, or None if not timestamped
-        """
-        import re
-
-        # Pattern to match: [start-end] word
-        pattern = r'\[(\d+\.?\d*)-(\d+\.?\d*)\]\s*(.+)'
-
-        aligned_lyrics = []
-        for line in lyrics_text.strip().split('\n'):
-            line = line.strip()
-            if not line:
-                continue
-
-            match = re.match(pattern, line)
-            if match:
-                start = float(match.group(1))
-                end = float(match.group(2))
-                word = match.group(3).strip()
-
-                aligned_lyrics.append({
-                    'word': word,
-                    'start': start,
-                    'end': end
-                })
-            else:
-                # Not in timestamp format, return None to indicate re-alignment needed
-                return None
-
-        return aligned_lyrics if aligned_lyrics else None
-
     def _clear_audio_cache(self):
         """Clear cached separated audio files and aligned lyrics."""
         if self.cache_temp_dir and os.path.exists(self.cache_temp_dir):
@@ -394,15 +355,9 @@ class KaraokeMakerApp(ctk.CTk):
                 # Cache the aligned lyrics so we don't need to transcribe again
                 self.cached_aligned_lyrics = aligned_lyrics
 
-                # Format lyrics with timestamps for editing
-                # Format: [start-end] word
-                lines = []
-                for word_info in aligned_lyrics:
-                    start = word_info['start']
-                    end = word_info['end']
-                    word = word_info['word']
-                    lines.append(f"[{start:.2f}-{end:.2f}] {word}")
-                lyrics_text = "\n".join(lines)
+                # Format lyrics with timestamps for editing:
+                # "[start-end] word" per line, blank line between lyric lines
+                lyrics_text = format_timestamped_lyrics(aligned_lyrics)
 
                 handler.cleanup()
 
@@ -414,7 +369,7 @@ class KaraokeMakerApp(ctk.CTk):
                     self.after(0, lambda: self.lyrics_textbox.delete("1.0", "end"))
                     self.after(0, lambda: self.lyrics_textbox.insert("1.0", lyrics_text))
                     self.after(0, lambda: self.lyrics_status_label.configure(
-                        text="Editable with timestamps - timing preserved when editing words"
+                        text="Editable - blank lines separate lyric lines"
                     ))
                     self.after(0, lambda: self.generate_btn.configure(state="normal"))
                     self._update_progress("Lyrics extracted successfully", 100)
@@ -577,7 +532,7 @@ class KaraokeMakerApp(ctk.CTk):
 
             # Try to parse timestamps from the lyrics text first
             # This preserves user edits to the words while keeping original timing
-            aligned_lyrics = self._parse_lyrics_with_timestamps(lyrics_text)
+            aligned_lyrics = parse_timestamped_lyrics(lyrics_text)
 
             if aligned_lyrics:
                 # Successfully parsed timestamps, use them directly

@@ -129,8 +129,8 @@ This only happens once. Models are cached for future use.
 1. **Select MP3 File**: Click "Browse" to select your MP3 file
 
 2. **Auto-Transcribe**: The app automatically transcribes lyrics with AI
-   - Lyrics appear with timestamps: `[0.00-0.50] word`
-   - Edit any words if transcription isn't perfect
+   - Lyrics appear with timestamps: `[0.00-0.50] word`, with a blank line between lyric lines
+   - Edit any words if transcription isn't perfect; move blank lines to change where lines break
    - Timing is preserved when you edit words
    - Click "Reload Lyrics" to re-transcribe if needed
 

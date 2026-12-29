@@ -1,7 +1,11 @@
-"""Text utilities for lyrics: splitting timed words into display lines and
-normalisation."""
+"""Text utilities for lyrics: splitting timed words into display lines, the
+timestamped transcript format and normalisation."""
 
-from typing import Dict, List
+import re
+from typing import Dict, List, Optional
+
+# Timestamped transcript format used in the editable lyrics box: "[12.34-12.80] word"
+_TIMESTAMP_LINE_RE = re.compile(r"^\[(\d+(?:\.\d*)?)-(\d+(?:\.\d*)?)\]\s*(.+)$")
 
 _APOSTROPHES = {"’": "'", "‘": "'", "ʼ": "'", "`": "'", "´": "'"}
 
@@ -79,3 +83,48 @@ def split_into_lines(
                 w["line"] = line
             line += 1
     return words
+
+
+def format_timestamped_lyrics(words: List[Dict]) -> str:
+    """Serialise words as "[start-end] word" lines, blank line between lyric lines."""
+    out = []
+    prev_line = None
+    for w in words:
+        line = w.get("line")
+        if prev_line is not None and line != prev_line:
+            out.append("")
+        out.append(f"[{w['start']:.2f}-{w['end']:.2f}] {w['word']}")
+        prev_line = line
+    return "\n".join(out)
+
+
+def parse_timestamped_lyrics(text: str) -> Optional[List[Dict]]:
+    """
+    Parse the "[start-end] word" format. Blank lines separate lyric lines.
+
+    Returns:
+        List of word dicts with 'word', 'start', 'end', 'line', or None if the
+        text is not (entirely) in timestamp format.
+    """
+    words = []
+    line = 0
+    pending_break = False
+    for raw in (text or "").strip().splitlines():
+        raw = raw.strip()
+        if not raw:
+            pending_break = bool(words)
+            continue
+        match = _TIMESTAMP_LINE_RE.match(raw)
+        if not match:
+            return None
+        if pending_break:
+            line += 1
+            pending_break = False
+        start, end = float(match.group(1)), float(match.group(2))
+        words.append({
+            "word": normalize_apostrophes(match.group(3).strip()),
+            "start": start,
+            "end": max(end, start),
+            "line": line,
+        })
+    return words or None
