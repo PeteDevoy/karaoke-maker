@@ -50,7 +50,8 @@ The application follows a sequential processing pipeline:
 
 1. **Vocal Separation** (`audio_processor.py`): Uses Demucs to separate vocals from instrumentals. Falls back to using original audio if Demucs is not installed.
 2. **Lyrics Acquisition** (`lyrics_handler.py`, `alignment.py`): Three methods:
-   - Auto-transcribe: Whisper transcribes vocals with word-level timestamps
+   - Auto-transcribe: Whisper transcribes the *original mix* with word-level timestamps.
+     Not the Demucs vocals: separation artifacts raised word error rate (35% -> 43% on a test song)
    - Lookup: AZLyrics API fetches lyrics, then forced alignment matches them to audio
    - Manual: User-provided lyrics with forced alignment
 3. **Video Rendering** (`video_renderer.py`): frames rendered with PIL and piped to FFmpeg

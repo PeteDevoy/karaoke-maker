@@ -327,68 +327,74 @@ class KaraokeMakerApp(ctk.CTk):
         self.lyrics_textbox.insert("1.0", "Extracting lyrics, please wait...")
         self.lyrics_status_label.configure(text="Extracting...")
 
+        def show_lyrics(text, status):
+            def update():
+                self.lyrics_textbox.delete("1.0", "end")
+                self.lyrics_textbox.insert("1.0", text)
+                self.lyrics_status_label.configure(text=status)
+            self.after(0, update)
+
         def extract_thread():
             try:
-                # Auto-transcribe with Whisper
-                self._update_progress("Transcribing lyrics with AI...", 0)
-                handler = LyricsHandler(progress_callback=self._update_progress)
+                try:
+                    # Whisper transcribes the original mix: on test songs it was clearly
+                    # more accurate than on Demucs-separated vocals (separation artifacts)
+                    self._update_progress("Transcribing lyrics with AI...", 0)
+                    handler = LyricsHandler(progress_callback=self._update_progress)
+                    aligned_lyrics = handler.transcribe_with_timestamps(self.mp3_path)
+                    handler.cleanup()
 
-                # Separate vocals for better transcription and cache for later use
-                import tempfile
-                if not self.cache_temp_dir:
-                    self.cache_temp_dir = tempfile.mkdtemp(prefix="karaoke_cache_")
+                    # Cache the aligned lyrics so we don't need to transcribe again
+                    self.cached_aligned_lyrics = aligned_lyrics
 
-                separator = VocalSeparator(progress_callback=self._update_progress)
-                vocals_path, instrumental_path = separator.separate_vocals(
-                    self.mp3_path,
-                    self.cache_temp_dir
-                )
-                separator.cleanup()
+                    # Format lyrics with timestamps for editing:
+                    # "[start-end] word" per line, blank line between lyric lines
+                    lyrics_text = format_timestamped_lyrics(aligned_lyrics)
+                    if not lyrics_text:
+                        raise ValueError("No lyrics extracted")
 
-                # Cache the separated files
-                self.cached_vocals_path = vocals_path
-                self.cached_instrumental_path = instrumental_path
-
-                # Transcribe to get text with timestamps (cache for later use)
-                aligned_lyrics = handler.transcribe_with_timestamps(vocals_path)
-
-                # Cache the aligned lyrics so we don't need to transcribe again
-                self.cached_aligned_lyrics = aligned_lyrics
-
-                # Format lyrics with timestamps for editing:
-                # "[start-end] word" per line, blank line between lyric lines
-                lyrics_text = format_timestamped_lyrics(aligned_lyrics)
-
-                handler.cleanup()
-
-                # Update UI with extracted lyrics
-                if lyrics_text:
                     # Store original text to detect edits later
                     self.original_lyrics_text = lyrics_text
-
-                    self.after(0, lambda: self.lyrics_textbox.delete("1.0", "end"))
-                    self.after(0, lambda: self.lyrics_textbox.insert("1.0", lyrics_text))
-                    self.after(0, lambda: self.lyrics_status_label.configure(
-                        text="Editable - blank lines separate lyric lines"
-                    ))
-                    self.after(0, lambda: self.generate_btn.configure(state="normal"))
+                    show_lyrics(lyrics_text, "Editable - blank lines separate lyric lines")
                     self._update_progress("Lyrics extracted successfully", 100)
-                else:
-                    raise ValueError("No lyrics extracted")
+                except Exception as e:
+                    show_lyrics(f"Failed to extract lyrics:\n{e}\n\nPlease reload to try again.",
+                                "Extraction failed")
+                    self._update_progress(f"Extraction failed: {e}", 0)
 
-            except Exception as e:
-                error_msg = str(e)
-                self.after(0, lambda: self.lyrics_textbox.delete("1.0", "end"))
-                self.after(0, lambda: self.lyrics_textbox.insert("1.0", f"Failed to extract lyrics:\n{error_msg}\n\nPlease reload to try again."))
-                self.after(0, lambda: self.lyrics_status_label.configure(text="Extraction failed"))
-                self._update_progress(f"Extraction failed: {error_msg}", 0)
-
+                try:
+                    # Separated vocals (for alignment) and instrumental (backing
+                    # track); the lyrics are already editable while this runs
+                    self._ensure_separated_audio()
+                    self._update_progress("Ready to generate", 100)
+                except Exception as e:
+                    self._update_progress(f"Vocal separation failed: {e}", 0)
             finally:
                 self.extracting_lyrics = False
-                self.after(0, lambda: self.reload_lyrics_btn.configure(state="normal"))
+
+                def enable_buttons():
+                    self.reload_lyrics_btn.configure(state="normal")
+                    self.generate_btn.configure(state="normal")
+                self.after(0, enable_buttons)
 
         thread = threading.Thread(target=extract_thread, daemon=True)
         thread.start()
+
+    def _ensure_separated_audio(self):
+        """Separate vocals/instrumental once per file and cache the result."""
+        if (self.cached_vocals_path and self.cached_instrumental_path
+                and os.path.exists(self.cached_vocals_path)
+                and os.path.exists(self.cached_instrumental_path)):
+            return
+        import tempfile
+        if not self.cache_temp_dir or not os.path.exists(self.cache_temp_dir):
+            self.cache_temp_dir = tempfile.mkdtemp(prefix="karaoke_cache_")
+        self._update_progress("Separating vocals...", 0)
+        separator = VocalSeparator(progress_callback=self._update_progress)
+        vocals_path, instrumental_path = separator.separate_vocals(self.mp3_path, self.cache_temp_dir)
+        separator.cleanup()
+        self.cached_vocals_path = vocals_path
+        self.cached_instrumental_path = instrumental_path
 
     def _update_progress(self, message: str, percent: float, detail_message: str = None, detail_percent: float = None):
         """
@@ -484,41 +490,11 @@ class KaraokeMakerApp(ctk.CTk):
 
     def _process_karaoke(self, output_path: str):
         """Process karaoke video in background thread."""
-        temp_dir = None
-
         try:
-            # Step 1: Get separated vocals (use cache if available)
+            # Step 1: separated vocals / instrumental (cached per file)
             if self.cancel_requested:
                 return
-
-            # Check if we have cached separated vocals
-            if self.cached_vocals_path and self.cached_instrumental_path:
-                if os.path.exists(self.cached_vocals_path) and os.path.exists(self.cached_instrumental_path):
-                    self._update_progress("Using cached separated vocals...", 10)
-                    vocals_path = self.cached_vocals_path
-                    instrumental_path = self.cached_instrumental_path
-                else:
-                    # Cache files were deleted, re-separate
-                    self._update_progress("Separating vocals...", 0)
-                    import tempfile
-                    temp_dir = tempfile.mkdtemp(prefix="karaoke_")
-                    separator = VocalSeparator(progress_callback=self._update_progress)
-                    vocals_path, instrumental_path = separator.separate_vocals(
-                        self.mp3_path,
-                        temp_dir
-                    )
-                    separator.cleanup()
-            else:
-                # No cache, separate now
-                self._update_progress("Separating vocals...", 0)
-                import tempfile
-                temp_dir = tempfile.mkdtemp(prefix="karaoke_")
-                separator = VocalSeparator(progress_callback=self._update_progress)
-                vocals_path, instrumental_path = separator.separate_vocals(
-                    self.mp3_path,
-                    temp_dir
-                )
-                separator.cleanup()
+            self._ensure_separated_audio()
 
             # Step 2: Get aligned lyrics
             if self.cancel_requested:
@@ -557,7 +533,7 @@ class KaraokeMakerApp(ctk.CTk):
                     aligner = LyricsAligner(progress_callback=self._update_progress)
                     aligned_lyrics = aligner.align_lyrics_to_audio(
                         lyrics_text,
-                        vocals_path
+                        self.cached_vocals_path
                     )
                     aligner.cleanup()
 
@@ -580,7 +556,7 @@ class KaraokeMakerApp(ctk.CTk):
 
             # Use instrumental track (no vocals) for karaoke video
             renderer.generate_karaoke_video(
-                instrumental_path,  # Use instrumental, not original MP3!
+                self.cached_instrumental_path,
                 aligned_lyrics,
                 output_path,
                 background_image=self.background_image_path,
@@ -608,11 +584,6 @@ class KaraokeMakerApp(ctk.CTk):
             ))
 
         finally:
-            # Clean up
-            if temp_dir and os.path.exists(temp_dir):
-                import shutil
-                shutil.rmtree(temp_dir, ignore_errors=True)
-
             # Re-enable buttons
             self.after(0, lambda: self.generate_btn.configure(state="normal"))
             self.after(0, lambda: self.cancel_btn.configure(state="disabled"))

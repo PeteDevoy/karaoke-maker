@@ -122,7 +122,7 @@ On first run, the application will download AI models:
 
 This only happens once. Models are cached for future use.
 
-**Note**: Without Demucs, the app will use the original audio (with background music) for transcription. This works fine but may be slightly less accurate than using isolated vocals. The karaoke video will include vocals in the background (not true karaoke). For best results, install Demucs to get instrumental-only tracks.
+**Note**: Whisper always transcribes the original mix - on test songs it was clearly more accurate there than on Demucs-separated vocals. Without Demucs the karaoke video includes the original vocals (not true karaoke). For best results, install Demucs (`venv/bin/pip install demucs`) to get instrumental-only tracks.
 
 ## Usage
 
