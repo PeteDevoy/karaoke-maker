@@ -49,11 +49,11 @@ pip install -U git+https://github.com/facebookresearch/demucs#egg=demucs
 The application follows a sequential processing pipeline:
 
 1. **Vocal Separation** (`audio_processor.py`): Uses Demucs to separate vocals from instrumentals. Falls back to using original audio if Demucs is not installed.
-2. **Lyrics Acquisition** (`lyrics_handler.py`, `alignment.py`): Three methods:
-   - Auto-transcribe: Whisper transcribes the *original mix* with word-level timestamps.
+2. **Lyrics Acquisition** (`lyrics_handler.py`, `alignment.py`, `lyrics_text.py`):
+   - Whisper transcribes the *original mix* with word-level timestamps (shown, editable, in the left pane).
      Not the Demucs vocals: separation artifacts raised word error rate (35% -> 43% on a test song)
-   - Lookup: AZLyrics API fetches lyrics, then forced alignment matches them to audio
-   - Manual: User-provided lyrics with forced alignment
+   - Optional reference lyrics (right pane) replace the transcription; headings are stripped
+   - Either way, `LyricsAligner` produces character-level timing with the MMS_FA CTC model
 3. **Video Rendering** (`video_renderer.py`): frames rendered with PIL and piped to FFmpeg
 
 ### Core Modules
@@ -73,12 +73,25 @@ The application follows a sequential processing pipeline:
 - `transcribe_with_timestamps()`: Returns word-level timestamps directly from Whisper
 - `lookup_lyrics()`: Uses azapi to scrape AZLyrics (unreliable, often blocked)
 
-**alignment.py** - LyricsAligner class
-- Forced alignment: transcribes audio with Whisper, then matches user-provided lyrics to transcribed words
-- Uses simple sequential matching algorithm (can be improved with DTW)
+**alignment.py** - LyricsAligner class (character-level forced alignment)
+- Emissions: torchaudio `MMS_FA` wav2vec2 model over the vocals in 30 s chunks (cached as `<vocals>.mmsfa.npy`)
+- `ctc_forced_align()`: numpy CTC Viterbi (torchaudio's `forced_align` is deprecated); optional per-frame
+  costs for pauses inside a word / line keep words compact
+- Alignment runs per line inside a time window, never over the whole song in one pass: on full mixes the
+  model sees too little of the voice to place lines globally. Windows come from Whisper word times
+  (`refine_word_timings`) or, for reference lyrics, from fuzzy word matching against the transcript
+  (`text_align` + `_blocks_from_anchors`); runs of unmatched lines are searched in the gap between anchors
+- Each block is aligned freely first; if a word comes out implausibly stretched or drifts from the
+  transcript relative to the rest of its line (`_needs_prior`), it is re-aligned with letters pulled
+  toward the transcript's word times, shifted by the line's median offset (Whisper is often off for a
+  whole line; pulling toward its raw times hurt singing). Fixed ~1 s fill errors on fast rap
+- CTC is "peaky" (a held note is mostly blank frames), so word ends are estimated separately in
+  `_finalize_word_ends`: with Demucs vocals, until the level drops 12 dB below the word's own peak
+  (a song-wide threshold let backing vocals/reverb drag fills out), capped at the transcript's end + 0.3 s
+- Output word dicts: `word`, `start`, `end`, `line`, `chars` (`[[char_index, time], ...]`)
 
-**lyrics_text.py** - splitting timed words into display lines, timestamped-transcript format
-(`[start-end] word`, blank line between lyric lines), text normalisation
+**lyrics_text.py** - reference-lyrics parsing and heading removal, timestamped-transcript format
+(`[start-end] word`, blank line between lyric lines), text normalisation for the aligner
 
 **video_renderer.py** - VideoRenderer class
 - 1920x1080 @ 25 FPS; style constants (colours, slot layout, fade/lead-in timings) at the top of the file
@@ -116,19 +129,23 @@ Each module that uses PyTorch (`audio_processor.py`, `lyrics_handler.py`, `align
 
 ### Processing Workflow
 
+When an MP3 is selected, `_auto_extract_lyrics()` transcribes the original mix with Whisper (the lyrics
+become editable straight away), then separates vocals/instrumental in the same background thread
+(`_ensure_separated_audio()`, cached until another file is selected or the app closes).
+
 When user clicks "Generate Karaoke Video":
 
-1. `_generate_karaoke()` validates inputs and spawns background thread
+1. `_generate_karaoke()` reads both lyrics panes, validates them and spawns a background thread
 2. `_process_karaoke()` runs the pipeline:
-   - Creates temp directory
-   - VocalSeparator.separate_vocals() → vocals.wav, instrumental.wav
-   - Based on mode:
-     - Auto: LyricsHandler.transcribe_with_timestamps() → word timestamps
-     - Lookup/Manual: LyricsAligner.align_lyrics_to_audio() → word timestamps
+   - `_ensure_separated_audio()` → vocals.wav, instrumental.wav (from the cache when present)
+   - `_align_lyrics()` → word timings with character timestamps:
+     - Reference lyrics (right pane, or plain text in the left pane): `LyricsAligner.align_reference_lyrics()`
+     - Timestamped transcription (left pane): `LyricsAligner.refine_word_timings()`
+     - If the alignment model can't be loaded, falls back to the transcription's word timings
    - VideoRenderer.generate_karaoke_video() → final MP4
    - Uses **instrumental.wav** (no vocals) as audio track
 3. Progress updates via queue (`_update_progress()` → `progress_queue`)
-4. Cleanup: Delete temp files, free model memory, re-enable UI
+4. Cleanup: free model memory, re-enable UI
 
 ### Thread Safety
 

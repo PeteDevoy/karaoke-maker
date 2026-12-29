@@ -11,10 +11,17 @@ import traceback
 
 from audio_processor import VocalSeparator
 from lyrics_handler import LyricsHandler
-from alignment import LyricsAligner
-from lyrics_text import format_timestamped_lyrics, parse_timestamped_lyrics
+from alignment import LyricsAligner, match_to_transcription
+from lyrics_text import format_timestamped_lyrics, parse_reference_lyrics, parse_timestamped_lyrics
 from video_renderer import VideoRenderer, GRADIENT_PRESETS
-from utils import extract_metadata, ensure_dir, sanitize_filename
+from utils import extract_metadata, sanitize_filename
+
+LYRICS_PLACEHOLDER = "Select an MP3 file to auto-extract lyrics..."
+REFERENCE_HINT = (
+    "Paste the song's lyrics with their line breaks. Headings like [Verse] or "
+    "Chorus x2 are ignored. When present, these lines are synced to the vocals "
+    "and used instead of the transcription."
+)
 
 
 # Set appearance mode and color theme
@@ -29,7 +36,7 @@ class KaraokeMakerApp(ctk.CTk):
         super().__init__()
 
         self.title("Karaoke Maker")
-        self.geometry("800x900")
+        self.geometry("1150x900")
         self.resizable(True, True)
 
         # State variables
@@ -44,11 +51,12 @@ class KaraokeMakerApp(ctk.CTk):
         # Cache separated audio files to avoid re-processing
         self.cached_vocals_path = None
         self.cached_instrumental_path = None
+        self.cached_vocals_isolated = False  # True when Demucs actually separated the vocals
         self.cache_temp_dir = None
 
-        # Cache aligned lyrics with timestamps (for auto mode)
-        self.cached_aligned_lyrics = None
-        self.original_lyrics_text = None  # Track original to detect edits
+        # Whisper transcription (word timestamps) and the last alignment result
+        self.cached_transcript = None
+        self.cached_alignment = None  # (cache key, aligned words)
 
         # Progress queue for thread communication
         self.progress_queue = queue.Queue()
@@ -120,16 +128,22 @@ class KaraokeMakerApp(ctk.CTk):
         browse_btn.pack(side="right")
 
     def _create_lyrics_section(self, parent):
-        """Create lyrics text area."""
-        lyrics_frame = ctk.CTkFrame(parent)
-        lyrics_frame.pack(fill="both", expand=True, pady=(0, 20))
+        """Create the transcription and reference lyrics panes, side by side."""
+        panes = ctk.CTkFrame(parent, fg_color="transparent")
+        panes.pack(fill="both", expand=True, pady=(0, 20))
+        panes.grid_columnconfigure((0, 1), weight=1, uniform="lyrics")
+        panes.grid_rowconfigure(0, weight=1)
+
+        lyrics_frame = ctk.CTkFrame(panes)
+        lyrics_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self._create_reference_pane(panes)
 
         header_frame = ctk.CTkFrame(lyrics_frame)
         header_frame.pack(fill="x", padx=10, pady=(10, 5))
 
         label = ctk.CTkLabel(
             header_frame,
-            text="Lyrics (AI auto-transcribed)",
+            text="Transcribed lyrics (AI)",
             font=ctk.CTkFont(size=14, weight="bold")
         )
         label.pack(side="left", anchor="w")
@@ -157,7 +171,40 @@ class KaraokeMakerApp(ctk.CTk):
             wrap="word"
         )
         self.lyrics_textbox.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        self.lyrics_textbox.insert("1.0", "Select an MP3 file to auto-extract lyrics...")
+        self.lyrics_textbox.insert("1.0", LYRICS_PLACEHOLDER)
+
+    def _create_reference_pane(self, parent):
+        """Create the optional reference lyrics pane."""
+        frame = ctk.CTkFrame(parent)
+        frame.grid(row=0, column=1, sticky="nsew")
+
+        header = ctk.CTkFrame(frame)
+        header.pack(fill="x", padx=10, pady=(10, 5))
+        ctk.CTkLabel(
+            header,
+            text="Reference lyrics (optional)",
+            font=ctk.CTkFont(size=14, weight="bold")
+        ).pack(side="left", anchor="w")
+        ctk.CTkButton(
+            header,
+            text="Clear",
+            width=70,
+            command=lambda: self.reference_textbox.delete("1.0", "end")
+        ).pack(side="right")
+
+        hint = ctk.CTkLabel(
+            frame,
+            text=REFERENCE_HINT,
+            font=ctk.CTkFont(size=11),
+            text_color="gray",
+            justify="left",
+            anchor="w",
+            wraplength=480
+        )
+        hint.pack(fill="x", padx=10, pady=(0, 5))
+
+        self.reference_textbox = ctk.CTkTextbox(frame, height=200, wrap="word")
+        self.reference_textbox.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
     def _create_background_section(self, parent):
         """Create background selection section."""
@@ -295,9 +342,10 @@ class KaraokeMakerApp(ctk.CTk):
 
         self.cached_vocals_path = None
         self.cached_instrumental_path = None
+        self.cached_vocals_isolated = False
         self.cache_temp_dir = None
-        self.cached_aligned_lyrics = None
-        self.original_lyrics_text = None
+        self.cached_transcript = None
+        self.cached_alignment = None
 
     def _reload_lyrics(self):
         """Reload lyrics using auto-transcription."""
@@ -306,7 +354,7 @@ class KaraokeMakerApp(ctk.CTk):
 
         # Confirm if there's already content
         current_lyrics = self.lyrics_textbox.get("1.0", "end").strip()
-        if current_lyrics and current_lyrics != "Select an MP3 file to auto-extract lyrics...":
+        if current_lyrics and current_lyrics != LYRICS_PLACEHOLDER:
             if not messagebox.askyesno(
                 "Reload Lyrics",
                 "This will replace your current lyrics. Continue?"
@@ -341,20 +389,15 @@ class KaraokeMakerApp(ctk.CTk):
                     # more accurate than on Demucs-separated vocals (separation artifacts)
                     self._update_progress("Transcribing lyrics with AI...", 0)
                     handler = LyricsHandler(progress_callback=self._update_progress)
-                    aligned_lyrics = handler.transcribe_with_timestamps(self.mp3_path)
+                    transcript = handler.transcribe_with_timestamps(self.mp3_path)
                     handler.cleanup()
+                    self.cached_transcript = transcript
+                    self.cached_alignment = None
 
-                    # Cache the aligned lyrics so we don't need to transcribe again
-                    self.cached_aligned_lyrics = aligned_lyrics
-
-                    # Format lyrics with timestamps for editing:
                     # "[start-end] word" per line, blank line between lyric lines
-                    lyrics_text = format_timestamped_lyrics(aligned_lyrics)
+                    lyrics_text = format_timestamped_lyrics(transcript)
                     if not lyrics_text:
                         raise ValueError("No lyrics extracted")
-
-                    # Store original text to detect edits later
-                    self.original_lyrics_text = lyrics_text
                     show_lyrics(lyrics_text, "Editable - blank lines separate lyric lines")
                     self._update_progress("Lyrics extracted successfully", 100)
                 except Exception as e:
@@ -363,7 +406,7 @@ class KaraokeMakerApp(ctk.CTk):
                     self._update_progress(f"Extraction failed: {e}", 0)
 
                 try:
-                    # Separated vocals (for alignment) and instrumental (backing
+                    # Separated vocals (for timing alignment) and instrumental (backing
                     # track); the lyrics are already editable while this runs
                     self._ensure_separated_audio()
                     self._update_progress("Ready to generate", 100)
@@ -374,6 +417,7 @@ class KaraokeMakerApp(ctk.CTk):
 
                 def enable_buttons():
                     self.reload_lyrics_btn.configure(state="normal")
+                    # Reference lyrics can still be used if transcription failed
                     self.generate_btn.configure(state="normal")
                 self.after(0, enable_buttons)
 
@@ -395,6 +439,8 @@ class KaraokeMakerApp(ctk.CTk):
         separator.cleanup()
         self.cached_vocals_path = vocals_path
         self.cached_instrumental_path = instrumental_path
+        self.cached_vocals_isolated = separator.isolated
+        self.cached_alignment = None
 
     def _update_progress(self, message: str, percent: float, detail_message: str = None, detail_percent: float = None):
         """
@@ -438,25 +484,24 @@ class KaraokeMakerApp(ctk.CTk):
             messagebox.showwarning("No File", "Please select an MP3 file first.")
             return
 
-        # Check if lyrics are available
-        lyrics_text = self.lyrics_textbox.get("1.0", "end").strip()
-        placeholder_texts = [
-            "Select an MP3 file to auto-extract lyrics...",
-            "Extracting lyrics, please wait..."
-        ]
-
-        if not lyrics_text or lyrics_text in placeholder_texts or lyrics_text.startswith("Failed to extract"):
-            messagebox.showwarning(
-                "No Lyrics",
-                "Please wait for lyrics to extract or click 'Reload Lyrics'."
-            )
-            return
-
         # Don't allow generation while extracting
         if self.extracting_lyrics:
             messagebox.showwarning(
                 "Please Wait",
                 "Lyrics are still being extracted. Please wait a moment."
+            )
+            return
+
+        # Read both panes here, on the UI thread
+        lyrics_text = self.lyrics_textbox.get("1.0", "end").strip()
+        reference_text = self.reference_textbox.get("1.0", "end").strip()
+        transcription_usable = bool(lyrics_text) and lyrics_text != LYRICS_PLACEHOLDER \
+            and not lyrics_text.startswith("Failed to extract")
+
+        if not parse_reference_lyrics(reference_text) and not transcription_usable:
+            messagebox.showwarning(
+                "No Lyrics",
+                "Paste reference lyrics, or click 'Reload Lyrics' to transcribe the song."
             )
             return
 
@@ -483,12 +528,101 @@ class KaraokeMakerApp(ctk.CTk):
         # Run processing in thread
         thread = threading.Thread(
             target=self._process_karaoke,
-            args=(output_path,),
+            args=(output_path, lyrics_text if transcription_usable else "", reference_text),
             daemon=True
         )
         thread.start()
 
-    def _process_karaoke(self, output_path: str):
+    def _align_lyrics(self, lyrics_text: str, reference_text: str):
+        """
+        Produce word timings for the video.
+
+        Reference lyrics (if any) are synced to the vocals; otherwise the
+        transcription pane's words are refined to character-level timing.
+        Plain text (no timestamps) in the transcription pane is treated as
+        reference lyrics.
+        """
+        reference_lines = parse_reference_lyrics(reference_text)
+        timed_words = None
+        if not reference_lines:
+            timed_words = parse_timestamped_lyrics(lyrics_text)
+            if timed_words is None:
+                reference_lines = parse_reference_lyrics(lyrics_text)
+        if not reference_lines and not timed_words:
+            raise ValueError("No lyrics available for alignment")
+
+        if reference_lines:
+            key = ("reference", tuple(tuple(line) for line in reference_lines))
+        else:
+            key = ("transcription", tuple((w["word"], w["start"], w["end"], w["line"]) for w in timed_words))
+        if self.cached_alignment and self.cached_alignment[0] == key:
+            self._update_progress("Using cached alignment...", 30)
+            return self.cached_alignment[1]
+
+        if reference_lines and not self.cached_transcript:
+            # Rough positions for the reference lines come from a transcription
+            self._update_progress("Transcribing vocals to locate the lyrics...", 0)
+            handler = LyricsHandler(progress_callback=self._update_progress)
+            try:
+                self.cached_transcript = handler.transcribe_with_timestamps(self.mp3_path)
+            except Exception as e:
+                print(f"Transcription failed, aligning without it: {e}")
+            finally:
+                handler.cleanup()
+
+        aligner = LyricsAligner(progress_callback=self._update_progress)
+        try:
+            if reference_lines:
+                self._update_progress("Syncing reference lyrics to the vocals...", 0)
+                aligned = aligner.align_reference_lyrics(
+                    reference_lines,
+                    self.cached_vocals_path,
+                    vocals_isolated=self.cached_vocals_isolated,
+                    transcript=self.cached_transcript,
+                )
+            else:
+                self._update_progress("Refining word timing...", 0)
+                aligned = aligner.refine_word_timings(
+                    timed_words,
+                    self.cached_vocals_path,
+                    vocals_isolated=self.cached_vocals_isolated,
+                )
+        except Exception as e:
+            # Alignment model unavailable (e.g. offline on first run): degrade gracefully
+            print(f"Character-level alignment failed: {e}\n{traceback.format_exc()}")
+            if reference_lines and self.cached_transcript:
+                self._update_progress("Alignment model unavailable - matching lyrics to transcription", 30)
+                aligned = match_to_transcription(reference_lines, self.cached_transcript)
+            elif timed_words:
+                self._update_progress("Alignment model unavailable - using transcription timing", 30)
+                aligned = timed_words
+            else:
+                raise
+        finally:
+            aligner.cleanup()
+
+        self.cached_alignment = (key, aligned)
+        if reference_lines:
+            self._show_synced_lyrics(aligned)
+        return aligned
+
+    def _show_synced_lyrics(self, aligned):
+        """
+        Put synced reference lyrics in the transcription pane so the user can
+        check where each line landed (repeated sections can be ambiguous) and
+        correct the timestamps if needed.
+        """
+        text = format_timestamped_lyrics(aligned)
+
+        def update():
+            self.lyrics_textbox.delete("1.0", "end")
+            self.lyrics_textbox.insert("1.0", text)
+            self.lyrics_status_label.configure(
+                text="Synced lyrics - to fix, edit times & clear reference"
+            )
+        self.after(0, update)
+
+    def _process_karaoke(self, output_path: str, lyrics_text: str, reference_text: str):
         """Process karaoke video in background thread."""
         try:
             # Step 1: separated vocals / instrumental (cached per file)
@@ -496,59 +630,19 @@ class KaraokeMakerApp(ctk.CTk):
                 return
             self._ensure_separated_audio()
 
-            # Step 2: Get aligned lyrics
+            # Step 2: word timings
             if self.cancel_requested:
                 return
-
-            # Get current lyrics from textbox
-            lyrics_text = self.lyrics_textbox.get("1.0", "end").strip()
-
-            if not lyrics_text:
-                raise ValueError("No lyrics available for alignment")
-
-            # Try to parse timestamps from the lyrics text first
-            # This preserves user edits to the words while keeping original timing
-            aligned_lyrics = parse_timestamped_lyrics(lyrics_text)
-
-            if aligned_lyrics:
-                # Successfully parsed timestamps, use them directly
-                self._update_progress("Using edited lyrics with preserved timestamps...", 30)
-            else:
-                # No timestamps in text, need to align
-                # Check if we can use cached aligned lyrics (exact match)
-                def normalize_text(text):
-                    """Normalize text for comparison (remove extra whitespace)."""
-                    return " ".join(text.split())
-
-                if (self.cached_aligned_lyrics and
-                    self.original_lyrics_text and
-                    normalize_text(lyrics_text) == normalize_text(self.original_lyrics_text)):
-                    # Lyrics unchanged, use cached alignment
-                    self._update_progress("Using cached alignment...", 30)
-                    aligned_lyrics = self.cached_aligned_lyrics
-                else:
-                    # Need to align lyrics to audio
-                    self._update_progress("Aligning lyrics to audio...", 0)
-
-                    aligner = LyricsAligner(progress_callback=self._update_progress)
-                    aligned_lyrics = aligner.align_lyrics_to_audio(
-                        lyrics_text,
-                        self.cached_vocals_path
-                    )
-                    aligner.cleanup()
-
-            # Step 3: Render video
-            if self.cancel_requested:
-                return
-
+            aligned_lyrics = self._align_lyrics(lyrics_text, reference_text)
             if not aligned_lyrics:
                 raise ValueError("No lyrics available for video generation")
 
+            # Step 3: render video
+            if self.cancel_requested:
+                return
             self._update_progress("Rendering karaoke video...", 0)
 
             renderer = VideoRenderer(progress_callback=self._update_progress)
-
-            # Get background settings
             gradient_colors = GRADIENT_PRESETS.get(self.gradient_preset.get())
             artist, title = extract_metadata(self.mp3_path)
             if not title:

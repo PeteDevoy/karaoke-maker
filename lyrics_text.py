@@ -1,13 +1,36 @@
-"""Text utilities for lyrics: splitting timed words into display lines, the
-timestamped transcript format and normalisation."""
+"""Text utilities for lyrics: reference-lyrics parsing, heading removal,
+timestamped transcript (de)serialisation and normalisation for alignment."""
 
 import re
-from typing import Dict, List, Optional
+import unicodedata
+from typing import Dict, List, Optional, Tuple
+
+# Section words used as headings in lyrics sites ("[Verse 2]", "Chorus x2", "Hook:")
+_SECTION_WORDS = (
+    r"(?:intro|outro|verse|pre[\s-]?chorus|post[\s-]?chorus|chorus|refrain|"
+    r"pre[\s-]?hook|hook|bridge|breakdown|interlude|instrumental|"
+    r"(?:guitar\s+|piano\s+|sax\s+)?solo|break|drop|build[\s-]?up|coda|tag|"
+    r"ad[\s-]?libs?|spoken(?:\s+word)?|skit|repeat(?:\s+(?:chorus|hook|verse))?)"
+)
+# Keyword + optional number / "x2" + optional ": performer"
+_HEADING_BODY = rf"{_SECTION_WORDS}(?:\s*\d+)?(?:\s*[x×]\s*\d+)?\s*(?::.*)?"
+
+# "Chorus", "Verse 1:", "Chorus x2", "Verse 2: Someone" (but NOT "Bridge over troubled water")
+_BARE_HEADING_RE = re.compile(rf"^\s*{_HEADING_BODY}\s*$", re.IGNORECASE)
+# "(Chorus)", "{Verse 2}", "(x2)", "(Repeat)"
+_PAREN_HEADING_RE = re.compile(
+    rf"^\s*[\(\{{<]\s*(?:{_HEADING_BODY}|[x×]\s*\d+|\d+\s*[x×]|repeat.*)\s*[\)\}}>]\s*$",
+    re.IGNORECASE,
+)
+# Square brackets are never sung: "[Verse 1]", "[Chorus: Artist]", "Hello [x2]"
+_SQUARE_BRACKETS_RE = re.compile(r"\[[^\]]*\]")
 
 # Timestamped transcript format used in the editable lyrics box: "[12.34-12.80] word"
 _TIMESTAMP_LINE_RE = re.compile(r"^\[(\d+(?:\.\d*)?)-(\d+(?:\.\d*)?)\]\s*(.+)$")
 
 _APOSTROPHES = {"’": "'", "‘": "'", "ʼ": "'", "`": "'", "´": "'"}
+_SPECIAL_LATIN = {"ß": "ss", "æ": "ae", "Æ": "ae", "ø": "o", "Ø": "o", "œ": "oe",
+                  "Œ": "oe", "đ": "d", "Đ": "d", "ł": "l", "Ł": "l", "þ": "th", "ð": "d"}
 
 
 def normalize_apostrophes(text: str) -> str:
@@ -15,6 +38,65 @@ def normalize_apostrophes(text: str) -> str:
     for src, dst in _APOSTROPHES.items():
         text = text.replace(src, dst)
     return text
+
+
+def is_heading(line: str) -> bool:
+    """True if a lyrics line is a section heading rather than sung text."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _BARE_HEADING_RE.match(stripped) or _PAREN_HEADING_RE.match(stripped):
+        return True
+    # A line made only of square-bracketed annotations
+    return not _SQUARE_BRACKETS_RE.sub("", stripped).strip()
+
+
+def parse_reference_lyrics(text: str) -> List[List[str]]:
+    """
+    Parse user-supplied reference lyrics into display lines.
+
+    Headings ([Verse], Chorus x2, (Hook) ...) and square-bracket annotations
+    are dropped; blank lines are ignored.
+
+    Returns:
+        List of lines, each a list of display words (punctuation kept).
+    """
+    lines = []
+    for raw in normalize_apostrophes(text or "").splitlines():
+        if is_heading(raw):
+            continue
+        cleaned = _SQUARE_BRACKETS_RE.sub(" ", raw)
+        words = cleaned.split()
+        if words:
+            lines.append(words)
+    return lines
+
+
+def alignment_chars(word: str) -> Tuple[str, List[int]]:
+    """
+    Normalise a display word to the aligner's alphabet (a-z and apostrophe).
+
+    Returns:
+        (chars, indices) where indices[k] is the position in `word` that
+        produced chars[k]. Characters with no Latin equivalent are dropped.
+    """
+    chars, indices = [], []
+    for idx, ch in enumerate(normalize_apostrophes(word)):
+        mapped = _SPECIAL_LATIN.get(ch)
+        if mapped is None:
+            mapped = unicodedata.normalize("NFKD", ch)
+        for c in mapped.lower():
+            if ("a" <= c <= "z") or c == "'":
+                chars.append(c)
+                indices.append(idx)
+    # Leading/trailing apostrophes ('cause, singin') are rarely voiced distinctly
+    while chars and chars[0] == "'":
+        chars.pop(0)
+        indices.pop(0)
+    while chars and chars[-1] == "'":
+        chars.pop()
+        indices.pop()
+    return "".join(chars), indices
 
 
 def _chars(chunk: List[Dict]) -> int:

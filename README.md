@@ -9,8 +9,9 @@ A user-friendly GUI application for creating karaoke videos from MP3 files. Sele
 
 - **AI-Powered Lyrics Transcription**:
   - Automatic transcription using OpenAI's Whisper
-  - Word-level timestamps for perfect sync
-  - Editable lyrics with preserved timing - fix any transcription errors while keeping perfect synchronization
+  - Editable lyrics with preserved timing - fix any transcription errors while keeping synchronization
+  - Optional reference lyrics: paste the real lyrics (with line breaks) and they are synced to the vocals; headings like `[Verse]` or `Chorus x2` are ignored
+  - Character-level timing from a forced-alignment model (torchaudio MMS_FA), so words fill in time with the singing
 
 - **High-Quality Audio Processing**:
   - Vocal separation using Meta's Demucs (optional)
@@ -118,11 +119,12 @@ pip install -U git+https://github.com/facebookresearch/demucs#egg=demucs
 
 On first run, the application will download AI models:
 - Whisper transcription model (~140MB for base model)
-- Demucs vocal separation model (~300MB, only if installed)
+- MMS_FA forced-alignment model (~1.2GB)
+- Demucs vocal separation model (~80MB, only if installed)
 
 This only happens once. Models are cached for future use.
 
-**Note**: Whisper always transcribes the original mix - on test songs it was clearly more accurate there than on Demucs-separated vocals. Without Demucs the karaoke video includes the original vocals (not true karaoke). For best results, install Demucs (`venv/bin/pip install demucs`) to get instrumental-only tracks.
+**Note**: Whisper always transcribes the original mix - on test songs it was clearly more accurate there than on Demucs-separated vocals. Demucs is used for the backing track and for timing: without it the karaoke video includes the original vocals (not true karaoke) and the letter timing is aligned against the full mix. With it, the app can also detect how long a word is held, so the fill of a held note ends when the singer stops. For best results, install Demucs (`venv/bin/pip install demucs`).
 
 ## Usage
 
@@ -133,6 +135,12 @@ This only happens once. Models are cached for future use.
    - Edit any words if transcription isn't perfect; move blank lines to change where lines break
    - Timing is preserved when you edit words
    - Click "Reload Lyrics" to re-transcribe if needed
+
+   **Or paste reference lyrics** in the right-hand pane, one lyric line per line. These are used
+   instead of the transcription: each line is located with the help of the transcription, then
+   synced to the vocals letter by letter. Section headings (`[Verse 1]`, `Chorus x2`, `(Hook)`)
+   are ignored. Write out repeated choruses in full - lines that aren't in the pasted lyrics
+   won't appear on screen.
 
 3. **Select Background**: Choose a gradient preset or upload a custom image
 
@@ -188,8 +196,8 @@ karaoke-maker/
 ├── main.py                 # Main GUI application
 ├── audio_processor.py      # Demucs vocal separation
 ├── lyrics_handler.py       # Whisper AI transcription
-├── alignment.py            # Forced alignment for lyrics
-├── lyrics_text.py          # Lyrics line splitting, text normalisation
+├── alignment.py            # Character-level forced alignment (MMS_FA + CTC)
+├── lyrics_text.py          # Lyrics parsing, heading removal, text normalisation
 ├── video_renderer.py       # FFmpeg video generation
 ├── utils.py                # Metadata extraction, helpers
 ├── requirements.txt        # Python dependencies
